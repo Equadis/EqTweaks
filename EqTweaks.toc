@@ -1,0 +1,15 @@
+## Interface: 11200
+## Title: EqTweaks
+## Notes: Quality-of-life and automation: roster, range, swing timer, chat behaviour, auto loot and other tweaks.
+## Version: 1.0.0
+## Author: Equadis
+## X-License: GPL-3.0-or-later
+## Dependencies: EqUI
+
+modules\swing.lua
+modules\range.lua
+modules\roster.lua
+modules\chatbehaviour.lua
+modules\qol.lua
+modules\addonlist.lua
+Bindings.xml
