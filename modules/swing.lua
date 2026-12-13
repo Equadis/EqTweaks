@@ -410,13 +410,28 @@ function impl:OnUpdate(now)
         if elapsed < 0 then elapsed = 0 end
     end
 
+    --[[ Text is only built when what it shows has changed. The bar redraws every
+         frame, but the timer reads to a tenth and the speed hardly ever moves, so
+         formatting both each frame made two strings (and a format string) a
+         frame, per hand, for numbers that were the same as the frame before. ]]--
     local timerText, speedText = "", ""
 
     if cfg.showTimer then
-        timerText = string.format("%." .. (cfg.decimals or 1) .. "f", speed - elapsed)
+        local decimals = cfg.decimals or 1
+        local scale = decimals == 0 and 1 or (decimals == 1 and 10 or (decimals == 2 and 100 or 1000))
+        local key = math.floor((speed - elapsed) * scale + 0.5)
+        if self.timerKey ~= key or self.timerDecimals ~= decimals then
+            self.timerKey, self.timerDecimals = key, decimals
+            self.timerCache = string.format("%." .. decimals .. "f", speed - elapsed)
+        end
+        timerText = self.timerCache
     end
     if cfg.showSpeed then
-        speedText = string.format("[%.2f]", speed)
+        if self.speedKey ~= speed then
+            self.speedKey = speed
+            self.speedCache = string.format("[%.2f]", speed)
+        end
+        speedText = self.speedCache
     end
 
     -- fill: empty right after swinging, full when ready. deplete: the reverse.
