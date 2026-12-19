@@ -151,7 +151,8 @@ Copyright (c) WobLight
 
 <https://github.com/McPewPew/QuestHaste>
 
-Used by: modules/qol.lua, the Quests section
+Used by: nothing now. It was modules/qol.lua's remembered-quest hand-in, replaced
+by Shift-held skipping. Kept as a record.
 
 The repository carries no LICENSE file; MIT confirmed by the maintainer of this
 addon. Recorded here rather than assumed, because the absence is real and the

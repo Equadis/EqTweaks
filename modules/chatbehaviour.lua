@@ -2100,6 +2100,16 @@ function M:OnEvent()
         self.chatReady = true
         self:ApplyChannelMemory()
 
+        --[[ **Once, for profiles saved while it was off by default.** Those
+             carry `history = false` they never chose, so a changed default
+             alone would leave them with no history. Switching it off again
+             afterwards is respected: this never runs twice. ]]--
+        local cfg = self:Config()
+        if not cfg.historyMigrated then
+            cfg.historyMigrated = true
+            cfg.history = true
+        end
+
         --[[ Replayed here rather than at bind, because the client restores its
              own windows as the world comes in and anything written before that
              is written into a frame it is about to rebuild. This fires again on

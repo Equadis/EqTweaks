@@ -11,5 +11,6 @@ modules\range.lua
 modules\roster.lua
 modules\chatbehaviour.lua
 modules\qol.lua
+modules\multibuy.lua
 modules\addonlist.lua
 Bindings.xml

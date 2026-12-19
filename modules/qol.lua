@@ -130,6 +130,11 @@ local M = OB.RegisterModule({
              difference between trusting it and checking your bags. ]]--
         vendorReport = true,
 
+        --[[ Shift-click buys past one stack, after asking. On, because it was
+             asked for and does nothing until a split box is confirmed. See
+             multibuy.lua. ]]--
+        buyAnyAmount = true,
+
         --[[ **The never-keep list**, which is the only thing in this addon that
              destroys anything.
 
@@ -206,15 +211,31 @@ local M = OB.RegisterModule({
              for. ]]--
         noRightClickAttack = false,
 
+        --[[ **An addon looking at something must not bring your old target back.**
+
+             Boss mods and macro addons target a unit to read it and then call
+             `TargetLastTarget` to put you back. With no target -- you just
+             pressed Escape -- there is nothing to put back, and the client
+             returns the target you cleared. On by default: it only acts when the
+             same script, in the same frame, moved the target first. ]]--
+        keepTargetCleared = true,
+
         --[[ **Dismount when you cast something.**
 
              1.12 will not do this and it is the single most common way to waste
              three seconds: you press a spell, the client says "You are mounted",
              you press the mount, you press the spell again.
 
-             Off, because it hooks the casting calls and anything in that path is
-             a decision -- particularly next to a bar addon. ]]--
-        dismount = false,
+             On: it was off, and "pressing an ability or attack does not get me
+             off my mount" turned out to be this switch. Profiles that already
+             saved it off keep their choice -- tick it in the options. ]]--
+        dismount = true,
+
+        --[[ **Dismount when you right-click a world object and are refused.**
+             Chests, quest objects and the like. On, because it was asked for and
+             only ever acts on a click the client has already turned down, so an
+             object you can use mounted never gets you off. ]]--
+        dismountInteract = true,
 
         --[[ **Destroy grey items below a value.**
 
@@ -233,20 +254,6 @@ local M = OB.RegisterModule({
              small and the slider says silver rather than copper to keep the
              number readable. ]]--
         junkValue = 5,
-
-        --[[ **Handing quests in without reading them**, from QuestHaste by
-             WobLight (MIT -- see NOTICE).
-
-             The case it is built for is the repeatable: an Alterac Valley
-             turn-in you have read forty times, four clicks each. The design that
-             makes it safe is that it is **per quest** -- you tell it which ones
-             you have finished reading, and it leaves everything else alone. ]]--
-        questHaste = false,
-
-        --[[ Every quest, not just remembered ones. Off, and it should stay off
-             for anybody levelling: the first read of a quest is the only chance
-             to notice it is the wrong one. On, it is a repeatables machine. ]]--
-        questAll = false,
 
         --[[ **The mob tooltip, which is named and not yet written.**
 
@@ -310,6 +317,8 @@ local M = OB.RegisterModule({
              vendor; a button is the same machinery on demand, and plenty of
              people want neither switched on and both available. ]]--
         { "Vendor Buttons", "vendorButtons", "boolean" },
+
+        { "Shift Click Buys Any Amount", "buyAnyAmount", "boolean" },
 
         --[==[ **AutoSell Junk and AutoRepair Equipment used to be listed here**,
              red and permanently greyed, as the roadmap entries planned.lua
@@ -439,31 +448,13 @@ local M = OB.RegisterModule({
 
         { "Do Not Attack On Right Click", "noRightClickAttack", "boolean" },
 
+        { "Keep Target Cleared After Esc", "keepTargetCleared", "boolean" },
+
         { "Mounts", "__s_mount", "section", "mount" },
 
         { "Dismount To Cast", "dismount", "boolean" },
+        { "Dismount To Click Objects And NPCs", "dismountInteract", "boolean" },
 
-        { "Quests", "__s_quest", "section", "quest" },
-
-        { "Hand In Remembered Quests", "questHaste", "boolean" },
-        { "Every Quest, Not Just Remembered Ones", "questAll", "boolean",
-          nil, nil, nil, nil, nil, "!questHaste" },
-
-        --[[ The list is built by Control-clicking quests rather than typed, so
-             the panel's job is to say how long it is and to offer the way back.
-             A remembered quest is an automatic hand-in, and a list nobody can
-             see or empty is a list that eventually surprises somebody. ]]--
-        { "List Remembered Quests", "__a_qlist", "action",
-          function() OB.PrintQuestList() end,
-          function()
-              local n = 0
-              for _ in pairs(OB.quests) do n = n + 1 end
-              if n == 0 then return "No Quests Remembered" end
-              return "List " .. n .. " Remembered Quest" .. (n == 1 and "" or "s")
-          end },
-
-        { "Forget Every Remembered Quest", "__a_qreset", "action",
-          function() OB.ForgetQuests() end },
     },
 
     events = { "MERCHANT_SHOW", "MERCHANT_CLOSED", "BAG_UPDATE",
@@ -2750,7 +2741,36 @@ function M:InstallAttackWatch()
             --[[ Set *before* the call, because the client can raise the combat
                  event synchronously inside it -- and a flag set afterwards would
                  arrive too late to protect the attack that set it. ]]--
-            OB.modules.qol.attackWanted = true
+            local m = OB.modules.qol
+            m.attackWanted = true
+
+            --[[ **An attack gets you off the mount too.** The client refuses a
+                 swing while mounted, so `/attack`, `/startattack` and every
+                 macro that runs `AttackTarget` did nothing until the second
+                 press -- only casts were hooked. Off the mount first, the same
+                 switch as a cast. ]]--
+            if m:ShouldDismount(nil) then m:Dismount() end
+
+            return original()
+        end
+    end
+
+    --[==[ **`StartAttack` as well, which is what `/startattack` calls.**
+
+         ClassicAPI provides it and SuperCleveRoidMacros' `/startattack` (and its
+         `[conditional]` form) goes through it rather than `AttackTarget`, so a
+         macro ending in `/startattack` neither dismounted nor counted as an
+         attack somebody asked for -- and with the right-click guard on, the swing
+         it started was stopped again. ]==]
+    if type(StartAttack) == "function" then
+        local original = StartAttack
+
+        StartAttack = function()
+            local m = OB.modules.qol
+            m.attackWanted = true
+
+            if m:ShouldDismount(nil) then m:Dismount() end
+
             return original()
         end
     end
@@ -2940,6 +2960,22 @@ function M:Dismount()
 
     if not index then return false end
     if type(CancelPlayerBuff) ~= "function" then return false end
+
+    --[[ **Who asked?** Every dismount names its caller in chat, because a mount
+         that vanishes with no key pressed is nearly always one of these hooks
+         firing for an addon rather than for you. `/script EqDismountLog=0` stops it. ]]--
+    if EqDismountLog ~= 0 and type(debugstack) == "function" then
+        local stack = debugstack(2, 4, 0) or ""
+        stack = string.gsub(stack, "Interface\\AddOns\\", "")
+        stack = string.gsub(stack, "\n", " < ")
+        if DEFAULT_CHAT_FRAME then
+            local why = self.refusalText and ("\"" .. self.refusalText .. "\" ") or ""
+            local sinceClick = self.clickAt and string.format("click %.2fs ago ", GetTime() - self.clickAt) or "no click "
+            DEFAULT_CHAT_FRAME:AddMessage("|cffff8040[dismount]|r " .. why .. sinceClick
+                    .. string.sub(stack, 1, 120))
+        end
+        self.refusalText = nil
+    end
 
     CancelPlayerBuff(index)
     self.lastMount = texture
@@ -3245,6 +3281,8 @@ function M:InstallDismount()
     if self.dismountInstalled then return end
     self.dismountInstalled = true
 
+    self:InstallClickWatch()
+
     if type(UseAction) == "function" then
         local original = UseAction
 
@@ -3255,6 +3293,10 @@ function M:InstallDismount()
             if type(GetActionTexture) == "function" then
                 texture = GetActionTexture(slot)
             end
+
+            --[[ So a refusal that follows is known to be this cast's and not a
+                 right-click on whatever the cursor was resting on. ]]--
+            m.castAt = GetTime()
 
             if m:ShouldDismount(texture) then m:Dismount() end
 
@@ -3276,6 +3318,7 @@ function M:InstallDismount()
 
         CastSpellByName = function(name, onSelf)
             local m = OB.modules.qol
+            m.castAt = GetTime()
             if m:ShouldDismount(nil) then m:Dismount() end
 
             return original(name, onSelf)
@@ -3283,178 +3326,236 @@ function M:InstallDismount()
     end
 end
 
---[[ The client refusing a cast because you are mounted. Whatever the wording,
+--[==[ **A right-click on a chest, refused because you are mounted.**
+
+     The click is handled in C and there is no hook on it, so this works from the
+     refusal: nothing gets you off the mount unless the client has just said no.
+     That also spares mailboxes and anything else usable from the saddle.
+
+     **ClassicAPI is what makes it one click.** Its tooltip says when the cursor
+     is over a world object, and `InteractUnit("mouseover")` does what the
+     right-click did. Without it an object cannot be told from anything else, so
+     the cast switch is the only one that applies. ]==]
+local CAST_WINDOW = 0.5
+local INTERACT_WAIT = 1.5
+local CLICK_WINDOW = 0.6
+
+local function hoveredObject()
+    if GameTooltip and type(GameTooltip.GetGameObject) == "function"
+            and GameTooltip:IsVisible() then
+        local name, id = GameTooltip:GetGameObject()
+        if name or id then return name, id end
+    end
+
+    --[[ **Anything with a unit under the cursor too**: vendors, flight masters
+         and the like, which the same refusal can hit. ]]--
+    if type(UnitExists) == "function" and UnitExists("mouseover") then
+        return UnitName("mouseover") or "", "unit"
+    end
+
+    return nil
+end
+
+--[[ Refusals that are not about the mount. Dismounting for these would not help
+     and would be a surprise. ]]--
+local NOT_THE_MOUNT = { "too far", "out of range", "line of sight", "facing",
+                        "in combat", "busy", "interrupted", "unknown unit",
+                        "invalid target", "no target", "not ready", "cooldown",
+                        "not enough", "must be", "requires", "cannot be",
+                        "already", "dead", "friendly", "hostile", "immune" }
+
+function M:InteractRefused(message)
+    if self.castAt and GetTime() - self.castAt < CAST_WINDOW then return false end
+
+    --[[ **Any wording, if it follows a right-click in the world.** Portals and
+         some objects refuse with text that does not say "mounted", so waiting
+         for the word left them un-dismounted. The click itself is the proof. ]]--
+    local says = string.find(string.lower(message), "mounted", 1, true)
+
+    if not says then
+        if not self.clickAt or GetTime() - self.clickAt > CLICK_WINDOW then
+            return false
+        end
+
+        local lower = string.lower(message)
+        for i = 1, table.getn(NOT_THE_MOUNT) do
+            if string.find(lower, NOT_THE_MOUNT[i], 1, true) then return false end
+        end
+
+        --[[ **One click buys one dismount.** An error that repeats every frame
+             (a stuck "Unknown unit.") would otherwise reuse the same click for
+             as long as it lasted. ]]--
+        self.clickAt = nil
+    end
+
+    local name, id = hoveredObject()
+    if not name and not id then return false end
+
+    return true, name, id
+end
+
+--[[ Called every frame while a click is waiting for the server to confirm the
+     dismount; the client refuses again if asked before then. Once only, and only
+     if the cursor is still on the same object. ]]--
+function M:FinishInteract()
+    local wait = self.pendingInteract
+    if not wait then return false end
+
+    if GetTime() > wait.expires then
+        self.pendingInteract = nil
+        return false
+    end
+
+    if self:Mounted() then return false end
+    self.pendingInteract = nil
+
+    local name, id = hoveredObject()
+    if name ~= wait.name or id ~= wait.id then return false end
+
+    InteractUnit("mouseover")
+    return true
+end
+
+function M:QueueInteract(name, id)
+    if type(InteractUnit) ~= "function" then return end
+
+    self.pendingInteract = {
+        name = name, id = id, expires = GetTime() + INTERACT_WAIT,
+    }
+
+    if not self.interactFrame then
+        self.interactFrame = CreateFrame("Frame")
+        self.interactFrame:SetScript("OnUpdate", function()
+            local m = OB.modules.qol
+            m:FinishInteract()
+            if not m.pendingInteract then this:Hide() end
+        end)
+    end
+
+    self.interactFrame:Show()
+end
+
+--[[ The client refusing something because you are mounted. Whatever the wording,
      the shape is the same, so this matches on the mounted-ness rather than on a
      string -- there is more than one refusal that says it, and the exact
      globals differ between 1.12 and the servers built on it. ]]--
 function M:OnCastRefused(message)
-    if not self:Config().dismount then return false end
     if not message then return false end
+    self.refusalText = message
 
-    if not string.find(string.lower(message), "mounted", 1, true) then
-        return false
+    local says = string.find(string.lower(message), "mounted", 1, true)
+
+    local object, name, id = self:InteractRefused(message)
+
+    if object and not says and not self:Mounted() then return false end
+
+    if object then
+        if not self:Config().dismountInteract then return false end
+        if not self:Dismount() then return false end
+
+        self:QueueInteract(name, id)
+        return true
     end
 
+    if not says then return false end
+    if not self:Config().dismount then return false end
+
     return self:Dismount()
+end
+
+--[[ Notes when a right-click lands in the world, which is the only thing that
+     separates a refused click from a refused cast. Chained onto whatever script
+     is already there. ]]--
+function M:InstallClickWatch()
+    if self.clickWatchInstalled or not WorldFrame then return end
+    self.clickWatchInstalled = true
+
+    local previous = WorldFrame:GetScript("OnMouseUp")
+    local previousDown = WorldFrame:GetScript("OnMouseDown")
+
+    --[[ **A click, not a camera turn.** Holding the right button and dragging
+         steers the camera, and the release counted as a click too -- so any
+         error text in the next half second (out of range, not enough rage,
+         anything) while the cursor rested on an object got you thrown off the
+         mount. Only a quick press-and-release is a click. ]]--
+    WorldFrame:SetScript("OnMouseDown", function()
+        if previousDown then previousDown() end
+        if arg1 == "RightButton" then OB.modules.qol.pressedAt = GetTime() end
+    end)
+
+    WorldFrame:SetScript("OnMouseUp", function()
+        if previous then previous() end
+        if arg1 == "RightButton" then
+            local m = OB.modules.qol
+            if m.pressedAt and GetTime() - m.pressedAt <= 0.3 then
+                m.clickAt = GetTime()
+            end
+            m.pressedAt = nil
+        end
+    end)
 end
 
 -- ---------------------------------------------------------------------------
 -- quests
 -- ---------------------------------------------------------------------------
 
---[[ **Handing in a quest you have already read**, from QuestHaste by WobLight.
+--[==[ **Holding Shift skips quest dialogue, and nothing else does.**
 
-     Ported rather than copied -- the storage, the settings and the event
-     dispatch all belong to this addon's shapes -- but the design is WobLight's
-     and it is the good part. Two decisions in particular are worth keeping
-     exactly as they are.
-
-     **It is per quest.** The obvious version of this feature accepts and hands
-     in everything, and it is the version that makes you miss the one quest you
-     had not read. So the list is opt-in, a quest at a time, and the thing it is
-     really for -- an Alterac Valley turn-in you have read forty times -- is on
-     it after the first Ctrl-click.
-
-     **The modifiers are a full grammar rather than a switch.** Ctrl remembers
-     and proceeds, Alt forgets, Shift inverts, nothing does what the list says.
-     Four behaviours on keys you are already holding, and no interface at all in
-     the moment you need them. ]]--
-function M:QuestRemembered(title, what)
-    if not title then return false end
-
-    if self:Config().questAll then return true end
-
-    local saved = OB.quests[title]
-    return (saved and saved[what]) and true or false
-end
-
-function M:RememberQuest(title, what)
-    if not title then return end
-
-    OB.quests[title] = OB.quests[title] or {}
-    OB.quests[title][what] = true
-
-    Say("remembering '" .. title .. "'.")
-end
-
---[[ Forgetting one half leaves the other. A quest you auto-accept but want to
-     read the reward text for is a real thing, and dropping the whole entry
-     because one half was cleared would quietly undo the other. ]]--
-function M:ForgetQuest(title, what)
-    if not title then return end
-
-    local saved = OB.quests[title]
-    if not saved then return end
-
-    saved[what] = nil
-
-    if not saved.accept and not saved.complete then
-        OB.quests[title] = nil
-    end
-
-    Say("forgot '" .. title .. "'.")
-end
-
---[[ **What the modifiers say to do**, in one place because all three quest
-     frames ask the same question.
-
-     Returns "forget" for Alt, or a boolean: whether to go ahead.
-
-     The `~=` is exclusive-or and is the whole of Shift. Remembered and no Shift
-     goes ahead; not remembered and Shift goes ahead; the other two do not. That
-     makes Shift "do the opposite of whatever the list says", which is both a way
-     to push one unremembered quest through and a way to hold a remembered one
-     while you read it. ]]--
-function M:QuestIntent(title, what)
-    if IsAltKeyDown() then return "forget" end
-
-    if IsControlKeyDown() then
-        self:RememberQuest(title, what)
-        return true
-    end
-
-    local remembered = self:QuestRemembered(title, what)
-    local shift = IsShiftKeyDown() and true or false
-
-    return remembered ~= shift
-end
-
-function M:QuestActive()
+     No switch and no list: Shift is the whole of the opt-in. Without it every
+     window waits for a click. Two things are never done for the player, Shift or
+     not: choosing between rewards, and paying a turn-in that costs money. ]==]
+function M:Skipping()
     if not OB.ModuleEnabled("qol") then return false end
-    return self:Config().questHaste and true or false
+    return IsShiftKeyDown() and true or false
 end
 
---[[ The quest text with an Accept button: the first window of a hand-out. ]]--
 function M:OnQuestDetail()
-    if not self:QuestActive() then return end
-
-    local title = GetTitleText()
-    local intent = self:QuestIntent(title, "accept")
-
-    if intent == "forget" then
-        self:ForgetQuest(title, "accept")
-        return
-    end
-
-    if intent then
-        --[[ Remembered across the window, so a quest pushed through by hand
-             carries on being pushed through at the next step rather than
-             stopping halfway. WobLight's, and it is what makes Shift usable. ]]--
-        self.questInFlight = title
-        AcceptQuest()
-    else
-        self.questInFlight = nil
-    end
+    if self:Skipping() then AcceptQuest() end
 end
 
---[[ The "have you brought it" window, with a Continue button. ]]--
 function M:OnQuestProgress()
-    if not self:QuestActive() then return end
-
-    local title = GetTitleText()
-    local intent = self:QuestIntent(title, "complete")
-
-    if intent == "forget" then
-        self:ForgetQuest(title, "complete")
-        return
-    end
-
-    --[[ Not completable means the items are not there. Pressing on would be
-         asking the client to do something it will refuse. ]]--
-    if (self.questInFlight == title or intent) and IsQuestCompletable() then
-        self.questInFlight = title
-        CompleteQuest()
-    else
-        self.questInFlight = nil
-    end
+    if self:Skipping() and IsQuestCompletable() then CompleteQuest() end
 end
 
---[[ The reward window, which is the one place this must be careful.
-
-     **Never when there is a choice of reward.** `GetQuestReward(index)` takes
-     one, and picking for somebody is picking wrong -- the whole point of a
-     choice is that only they know which. So a quest with rewards to choose
-     between stops here and waits, however firmly it is on the list.
-
-     Not a setting. There is no version of "pick a reward for me" that is a good
-     idea, and offering it would be offering somebody a way to lose an item they
-     wanted. ]]--
 function M:OnQuestComplete()
-    if not self:QuestActive() then return end
+    if not self:Skipping() then return end
+    if GetNumQuestChoices() > 0 then return end
 
-    local title = GetTitleText()
-    local intent = self:QuestIntent(title, "complete")
-
-    if intent == "forget" then
-        self:ForgetQuest(title, "complete")
+    --[[ The client asks before spending money. Calling GetQuestReward here
+         would skip the asking. ]]--
+    if type(GetQuestMoneyToGet) == "function"
+            and (GetQuestMoneyToGet() or 0) > 0 then
         return
     end
 
-    if (self.questInFlight == title or intent) and GetNumQuestChoices() == 0 then
-        GetQuestReward()
-    end
+    GetQuestReward()
+end
 
-    self.questInFlight = nil
+--[[ The quest last handed in, per character, so Shift on a menu can repeat it. ]]--
+function M:LastTurnIn()
+    local all = EqUIDB.lastTurnIn
+    return all and all[UnitName("player") or ""]
+end
+
+function M:NoteTurnIn(title)
+    if not title or title == "" then return end
+
+    EqUIDB.lastTurnIn = EqUIDB.lastTurnIn or {}
+    EqUIDB.lastTurnIn[UnitName("player") or ""] = title
+end
+
+--[[ Every hand-in passes through GetQuestReward, clicked or skipped, so this is
+     the one place that sees them all. ]]--
+function M:InstallTurnInWatch()
+    if self.turnInWatched or type(GetQuestReward) ~= "function" then return end
+    self.turnInWatched = true
+
+    local original = GetQuestReward
+
+    GetQuestReward = function(choice)
+        OB.modules.qol:NoteTurnIn(GetTitleText())
+        return original(choice)
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -3473,62 +3574,61 @@ local function titlesFrom(list)
     return out
 end
 
---[==[ **Which of an NPC's quests to pick**, in the order somebody would.
+--[[ Whether the quest log says this turn-in is not ready. The NPC's menu does
+     not say, and picking one that is not ready stops the skipping dead. A quest
+     the log cannot answer for (a collapsed header) counts as ready. ]]--
+function M:QuestUnfinished(title)
+    if type(GetNumQuestLogEntries) ~= "function" then return false end
 
-     Anything remembered first, available before active -- taking a repeatable
-     is what starts the loop. Then, because Shift is held and Shift means
-     "push this through", the first quest on offer and then the first one in
-     progress: accepting first, so that Shift held across a menu takes the new
-     quests and then turns the old ones in, and a turn-in that is not ready
-     stops at its own window rather than being asked for first.
+    for i = 1, GetNumQuestLogEntries() do
+        local name, _, _, header, _, complete = GetQuestLogTitle(i)
 
-     It used to stop at the remembered ones, which made Shift on a menu do
-     nothing for a quest you had never read -- while Shift on that quest's own
-     window pushed it through. Reported as exactly that.
-
-     Returns the kind and the index, or nothing at all, so the caller does the
-     selecting and this only decides. ]==]
-function M:BestQuest(available, active)
-    for i = 1, table.getn(available) do
-        if self:QuestRemembered(available[i], "accept") then
-            return "available", i
+        if not header and name == title then
+            if complete == 1 then return false end
+            if complete == -1 then return true end
+            return (GetNumQuestLeaderBoards(i) or 0) > 0
         end
     end
 
-    for i = 1, table.getn(active) do
-        if self:QuestRemembered(active[i], "complete") then
-            return "active", i
+    return false
+end
+
+--[==[ **Which quest Shift takes.** `lists` is in the order the window shows them.
+
+     The quest last handed in wins if it is on the menu: only a repeatable is
+     still offered after its turn-in, so this is how a repeatable is repeated
+     without the client ever saying which quests are repeatable. Otherwise the
+     first one listed, passing over turn-ins that are not ready. ]==]
+function M:PickQuest(lists)
+    local last = self:LastTurnIn()
+    local first
+
+    for l = 1, table.getn(lists) do
+        local list = lists[l]
+
+        for i = 1, table.getn(list.titles) do
+            local title = list.titles[i]
+
+            if not (list.turnIn and self:QuestUnfinished(title)) then
+                if title == last then return list.pick, i end
+                if not first then first = { list.pick, i } end
+            end
         end
     end
 
-    if table.getn(available) > 0 then return "available", 1 end
-    if table.getn(active) > 0 then return "active", 1 end
-
+    if first then return first[1], first[2] end
     return nil
 end
 
---[==[ **Shift on an NPC's menu takes the obvious quest**, and on a dialogue
-     with one thing to say, says it.
+--[[ A menu with no quest to take and exactly one thing to say is a page of
+     quest dialogue to turn. Several is a menu, and is left alone. ]]--
+function M:OnGossip(lists, options, pickOption)
+    if not self:Skipping() then return false end
 
-     Shift rather than automatic, and this is deliberate: a gossip menu is also
-     how you reach a flight master, a bank and a trainer, and an addon that
-     jumped to a quest every time you opened one would be taking the menu away.
+    local pick, index = self:PickQuest(lists)
 
-     `options` is the gossip's own list of things to say. One of them is a
-     "continue" -- the quest-chain dialogue that goes on for three pages --
-     and Shift turns the page. Several is a menu, and a menu is left to the
-     person holding the mouse. ]==]
-function M:OnGossip(available, active, pickAvailable, pickActive, options, pickOption)
-    if not self:QuestActive() then return false end
-    if not IsShiftKeyDown() then return false end
-
-    local kind, index = self:BestQuest(available, active)
-
-    if kind == "available" then
-        pickAvailable(index)
-        return true
-    elseif kind == "active" then
-        pickActive(index)
+    if pick then
+        pick(index)
         return true
     end
 
@@ -3587,15 +3687,18 @@ function M:OnEvent()
         local options = type(GetGossipOptions) == "function"
                 and titlesFrom({ GetGossipOptions() }) or {}
 
-        self:OnGossip(titlesFrom({ GetGossipAvailableQuests() }),
-                titlesFrom({ GetGossipActiveQuests() }),
-                SelectGossipAvailableQuest, SelectGossipActiveQuest,
-                options, SelectGossipOption)
+        -- The gossip window shows offers above turn-ins.
+        self:OnGossip({
+            { titles = titlesFrom({ GetGossipAvailableQuests() }),
+              pick = SelectGossipAvailableQuest },
+            { titles = titlesFrom({ GetGossipActiveQuests() }),
+              pick = SelectGossipActiveQuest, turnIn = true },
+        }, options, SelectGossipOption)
         return
     end
 
-    --[[ The other kind of NPC menu -- no gossip text, just a list. Same
-         decision, different four calls to read it with. ]]--
+    --[[ The other kind of NPC menu -- no gossip text, just a list, and this one
+         shows turn-ins above offers. ]]--
     if event == "QUEST_GREETING" then
         local available, active = {}, {}
 
@@ -3607,7 +3710,10 @@ function M:OnEvent()
             table.insert(active, GetActiveTitle(i))
         end
 
-        self:OnGossip(available, active, SelectAvailableQuest, SelectActiveQuest)
+        self:OnGossip({
+            { titles = active, pick = SelectActiveQuest, turnIn = true },
+            { titles = available, pick = SelectAvailableQuest },
+        })
         return
     end
 
@@ -4344,7 +4450,145 @@ function M:RefreshRarity()
     return true
 end
 
+--[==[ **`TargetLastTarget` after a script borrowed the target.**
+
+     Macros and boss mods target a unit, act on it, then call `TargetLastTarget`
+     to go back. The client's "last target" is the last one you *had*, so with no
+     target (Escape) it brings back the one you cleared: the target re-selects
+     itself. There, going back means clearing.
+
+     **The borrow and the give-back happen in one frame**, so that is the whole
+     test. A timer was tried: it either missed the calls it did not wrap or
+     dropped an enemy picked a moment after a script looked at something. A
+     click or a key press is its own frame, so every targeting call can be
+     watched without touching what the player chooses. ]==]
+function M:NoteTargetSwap()
+    if self.retargetHad ~= nil then return end
+    if not (self:Config().keepTargetCleared and OB.ModuleEnabled("qol")) then return end
+
+    self.retargetHad = UnitExists("target") and true or false
+    self.retargetReset:Show()
+end
+
+--[==[ **Says who took the target, the moment it goes.**
+
+     Reported 2026-12-18: the target drops on any right-click, even a camera
+     drag. Nothing in the code reads as the cause, so this names it: every Lua
+     call that can change the target is noted with its caller, and when the
+     target disappears the most recent ones are printed beside what the mouse
+     was doing. No Lua call listed means the client did it itself.
+     Off with `/script EqTargetLog=0`. ]==]
+function M:NoteTargetCall(name, arg)
+    local list = self.targetCalls
+    if not list then list = {} self.targetCalls = list end
+
+    local stack = ""
+    if type(debugstack) == "function" then
+        stack = debugstack(3, 3, 0) or ""
+        stack = string.gsub(stack, "Interface\\AddOns\\", "")
+        stack = string.gsub(stack, "[\n\r]+", " < ")
+        stack = string.sub(stack, 1, 110)
+    end
+
+    table.insert(list, { at = GetTime(), name = name, arg = arg, stack = stack })
+    if table.getn(list) > 6 then table.remove(list, 1) end
+end
+
+function M:InstallTargetLog()
+    if self.targetLogInstalled then return end
+    self.targetLogInstalled = true
+
+    local frame = CreateFrame("Frame")
+    frame:RegisterEvent("PLAYER_TARGET_CHANGED")
+    frame:SetScript("OnEvent", function()
+        local m = OB.modules.qol
+        local has = UnitExists("target") and true or false
+        local had = m.targetHad
+        m.targetHad = has
+
+        if has or not had or EqTargetLog ~= 1 then return end -- debug log: /run EqTargetLog = 1 turns it on
+
+        local now = GetTime()
+        local out = {}
+        local list = m.targetCalls or {}
+        for i = table.getn(list), 1, -1 do
+            local c = list[i]
+            if now - c.at < 1 then
+                table.insert(out, c.name .. "(" .. tostring(c.arg) .. ") "
+                        .. string.format("%.2f", now - c.at) .. "s ago: " .. c.stack)
+            end
+        end
+
+        local text = "|cffff8040[target lost]|r right=" .. tostring(IsMouseButtonDown("RightButton") and 1 or 0)
+                .. " left=" .. tostring(IsMouseButtonDown("LeftButton") and 1 or 0)
+                .. " guard=" .. tostring(m.retargetHad)
+                .. " calls=" .. table.getn(out)
+
+        if DEFAULT_CHAT_FRAME then
+            DEFAULT_CHAT_FRAME:AddMessage(text)
+            for i = 1, table.getn(out) do DEFAULT_CHAT_FRAME:AddMessage("   " .. out[i]) end
+        end
+    end)
+
+    for _, name in ipairs({ "ClearTarget", "TargetLastTarget", "AssistUnit", "AssistByName",
+                            "TargetUnit", "TargetByName", "TargetNearestEnemy" }) do
+        local original = getglobal(name)
+        if type(original) == "function" then
+            setglobal(name, function(a, b, c)
+                OB.modules.qol:NoteTargetCall(name, a)
+                return original(a, b, c)
+            end)
+        end
+    end
+end
+
+function M:InstallRetargetGuard()
+    if self.retargetInstalled then return end
+    self.retargetInstalled = true
+
+    local reset = CreateFrame("Frame")
+    reset:Hide()
+    reset:SetScript("OnUpdate", function()
+        OB.modules.qol.retargetHad = nil
+        reset:Hide()
+    end)
+    self.retargetReset = reset
+
+    local names = { "TargetUnit", "TargetByName", "AssistUnit", "AssistByName",
+                    "TargetNearestEnemy", "TargetNearestFriend",
+                    "TargetNearestPartyMember", "TargetNearestRaidMember" }
+
+    for i = 1, table.getn(names) do
+        local name = names[i]
+        local original = getglobal(name)
+
+        if type(original) == "function" then
+            setglobal(name, function(a, b, c)
+                OB.modules.qol:NoteTargetSwap()
+                return original(a, b, c)
+            end)
+        end
+    end
+
+    if type(TargetLastTarget) == "function" then
+        local original = TargetLastTarget
+
+        TargetLastTarget = function()
+            local m = OB.modules.qol
+
+            if m.retargetHad == false then
+                if UnitExists("target") then ClearTarget() end
+                return
+            end
+
+            return original()
+        end
+    end
+end
+
 function M:OnBind()
+    self:InstallRetargetGuard()
+    self:InstallTargetLog()
     self:InstallDismount()
     self:InstallModelRotation()
     self:InstallLazyModelRotation()
@@ -4353,9 +4597,11 @@ function M:OnBind()
     self:InstallMapLabel()
     self:InstallConfirmSkip()
     self:InstallAutoRollCommands()
+    self:InstallTurnInWatch()
     self:InstallRollButtons()
     self:InstallMacroIcons()
     self:HookMerchantUpdate()
+    self:InstallMultiBuy()
     self:ApplyCamera()
     self:ApplyRightClick()
     self:InstallRarityBorders()
