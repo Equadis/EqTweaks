@@ -2961,21 +2961,6 @@ function M:Dismount()
     if not index then return false end
     if type(CancelPlayerBuff) ~= "function" then return false end
 
-    --[[ **Who asked?** Every dismount names its caller in chat, because a mount
-         that vanishes with no key pressed is nearly always one of these hooks
-         firing for an addon rather than for you. `/script EqDismountLog=0` stops it. ]]--
-    if EqDismountLog ~= 0 and type(debugstack) == "function" then
-        local stack = debugstack(2, 4, 0) or ""
-        stack = string.gsub(stack, "Interface\\AddOns\\", "")
-        stack = string.gsub(stack, "\n", " < ")
-        if DEFAULT_CHAT_FRAME then
-            local why = self.refusalText and ("\"" .. self.refusalText .. "\" ") or ""
-            local sinceClick = self.clickAt and string.format("click %.2fs ago ", GetTime() - self.clickAt) or "no click "
-            DEFAULT_CHAT_FRAME:AddMessage("|cffff8040[dismount]|r " .. why .. sinceClick
-                    .. string.sub(stack, 1, 120))
-        end
-        self.refusalText = nil
-    end
 
     CancelPlayerBuff(index)
     self.lastMount = texture
@@ -3005,6 +2990,56 @@ function M:ShouldDismount(texture)
             return false
         end
     end
+
+    return true
+end
+
+-- Spells that only open a crafting window. Those work from the saddle.
+local CRAFT_WINDOWS = {
+    ["alchemy"] = true, ["blacksmithing"] = true, ["cooking"] = true,
+    ["enchanting"] = true, ["engineering"] = true, ["first aid"] = true,
+    ["jewelcrafting"] = true, ["leatherworking"] = true, ["poisons"] = true,
+    ["smelting"] = true, ["tailoring"] = true,
+}
+
+local function isWindowName(name)
+    if not name then return false end
+    name = string.lower((string.gsub(name, "%s*%(.*%)%s*$", "")))
+    return CRAFT_WINDOWS[name] == true
+end
+
+--[[ A bar slot says nothing about which spell it holds, so its icon is matched
+     against the crafting spells in the spellbook. ]]--
+function M:OpensCraftWindow(texture)
+    if not texture or type(GetSpellName) ~= "function" then return false end
+
+    local i = 1
+    while true do
+        local name = GetSpellName(i, "spell")
+        if not name then return false end
+        if isWindowName(name) and GetSpellTexture(i, "spell") == texture then
+            return true
+        end
+        i = i + 1
+    end
+end
+
+--[[ **Only a spell on a bar gets you off before it runs.** An item (gear
+     swapped from a bar, a potion, a trinket) and a macro (a gear swap) are left
+     alone: a `/cast` inside a macro still goes through `CastSpellByName`, and
+     anything the client refuses still reaches `UI_ERROR_MESSAGE`.
+
+     `GetActionInfo` comes from ClassicAPI. Without it only what 1.12 can tell
+     apart is left out: macros, worn items and consumables. ]]--
+function M:ActionIsSpell(slot)
+    if type(GetActionInfo) == "function" then
+        local kind = GetActionInfo(slot)
+        return kind == "spell"
+    end
+
+    if type(GetActionText) == "function" and GetActionText(slot) then return false end
+    if type(IsEquippedAction) == "function" and IsEquippedAction(slot) then return false end
+    if type(IsConsumableAction) == "function" and IsConsumableAction(slot) then return false end
 
     return true
 end
@@ -3298,7 +3333,10 @@ function M:InstallDismount()
                  right-click on whatever the cursor was resting on. ]]--
             m.castAt = GetTime()
 
-            if m:ShouldDismount(texture) then m:Dismount() end
+            if m:ActionIsSpell(slot) and not m:OpensCraftWindow(texture)
+                    and m:ShouldDismount(texture) then
+                m:Dismount()
+            end
 
             --[[ A button press is a deliberate act, so whatever it starts is
                  wanted -- including an auto-attack. See InstallAttackWatch. ]]--
@@ -3319,7 +3357,7 @@ function M:InstallDismount()
         CastSpellByName = function(name, onSelf)
             local m = OB.modules.qol
             m.castAt = GetTime()
-            if m:ShouldDismount(nil) then m:Dismount() end
+            if not isWindowName(name) and m:ShouldDismount(nil) then m:Dismount() end
 
             return original(name, onSelf)
         end
@@ -3441,7 +3479,6 @@ end
      globals differ between 1.12 and the servers built on it. ]]--
 function M:OnCastRefused(message)
     if not message then return false end
-    self.refusalText = message
 
     local says = string.find(string.lower(message), "mounted", 1, true)
 
@@ -4470,78 +4507,6 @@ function M:NoteTargetSwap()
     self.retargetReset:Show()
 end
 
---[==[ **Says who took the target, the moment it goes.**
-
-     Reported 2026-12-18: the target drops on any right-click, even a camera
-     drag. Nothing in the code reads as the cause, so this names it: every Lua
-     call that can change the target is noted with its caller, and when the
-     target disappears the most recent ones are printed beside what the mouse
-     was doing. No Lua call listed means the client did it itself.
-     Off with `/script EqTargetLog=0`. ]==]
-function M:NoteTargetCall(name, arg)
-    local list = self.targetCalls
-    if not list then list = {} self.targetCalls = list end
-
-    local stack = ""
-    if type(debugstack) == "function" then
-        stack = debugstack(3, 3, 0) or ""
-        stack = string.gsub(stack, "Interface\\AddOns\\", "")
-        stack = string.gsub(stack, "[\n\r]+", " < ")
-        stack = string.sub(stack, 1, 110)
-    end
-
-    table.insert(list, { at = GetTime(), name = name, arg = arg, stack = stack })
-    if table.getn(list) > 6 then table.remove(list, 1) end
-end
-
-function M:InstallTargetLog()
-    if self.targetLogInstalled then return end
-    self.targetLogInstalled = true
-
-    local frame = CreateFrame("Frame")
-    frame:RegisterEvent("PLAYER_TARGET_CHANGED")
-    frame:SetScript("OnEvent", function()
-        local m = OB.modules.qol
-        local has = UnitExists("target") and true or false
-        local had = m.targetHad
-        m.targetHad = has
-
-        if has or not had or EqTargetLog ~= 1 then return end -- debug log: /run EqTargetLog = 1 turns it on
-
-        local now = GetTime()
-        local out = {}
-        local list = m.targetCalls or {}
-        for i = table.getn(list), 1, -1 do
-            local c = list[i]
-            if now - c.at < 1 then
-                table.insert(out, c.name .. "(" .. tostring(c.arg) .. ") "
-                        .. string.format("%.2f", now - c.at) .. "s ago: " .. c.stack)
-            end
-        end
-
-        local text = "|cffff8040[target lost]|r right=" .. tostring(IsMouseButtonDown("RightButton") and 1 or 0)
-                .. " left=" .. tostring(IsMouseButtonDown("LeftButton") and 1 or 0)
-                .. " guard=" .. tostring(m.retargetHad)
-                .. " calls=" .. table.getn(out)
-
-        if DEFAULT_CHAT_FRAME then
-            DEFAULT_CHAT_FRAME:AddMessage(text)
-            for i = 1, table.getn(out) do DEFAULT_CHAT_FRAME:AddMessage("   " .. out[i]) end
-        end
-    end)
-
-    for _, name in ipairs({ "ClearTarget", "TargetLastTarget", "AssistUnit", "AssistByName",
-                            "TargetUnit", "TargetByName", "TargetNearestEnemy" }) do
-        local original = getglobal(name)
-        if type(original) == "function" then
-            setglobal(name, function(a, b, c)
-                OB.modules.qol:NoteTargetCall(name, a)
-                return original(a, b, c)
-            end)
-        end
-    end
-end
-
 function M:InstallRetargetGuard()
     if self.retargetInstalled then return end
     self.retargetInstalled = true
@@ -4588,7 +4553,6 @@ end
 
 function M:OnBind()
     self:InstallRetargetGuard()
-    self:InstallTargetLog()
     self:InstallDismount()
     self:InstallModelRotation()
     self:InstallLazyModelRotation()

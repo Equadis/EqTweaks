@@ -2023,65 +2023,6 @@ function M:ApplyChannelMemory()
     return removed
 end
 
---[[ **What each chat window actually holds**, printed.
-
-     Written for the same reason `/eq windows` was: two rounds of reading the
-     code did not find why chat settings come back changed after a reload, and a
-     third would not either. What settles it is one line of output per window --
-     the channels it is showing and the message groups it is registered for,
-     beside whether this module has touched either.
-
-     `messageTypeList` is the one that matters and the one nothing else prints.
-     "Raid" and "Officer" are message *groups*, not channels, and the two are
-     kept in different places by the client -- so a report that showed only
-     channels would look fine while the actual problem sat one field away. ]]--
-function M:PrintReport()
-    local cfg = self:Config()
-
-    Say("chat module: " .. (OB.ModuleEnabled("chat") and "on" or "off")
-            .. ", separate groups: " .. tostring(cfg.separate)
-            .. ", hooks: " .. tostring(self.channelMemoryInstalled and true or false))
-
-
-    for i = 1, WINDOWS do
-        local frame = getglobal("ChatFrame" .. i)
-
-        if frame then
-            local channels = {}
-            local groups = {}
-
-            for j = 1, table.getn(frame.channelList or {}) do
-                table.insert(channels, tostring(frame.channelList[j]))
-            end
-
-            for j = 1, table.getn(frame.messageTypeList or {}) do
-                table.insert(groups, tostring(frame.messageTypeList[j]))
-            end
-
-            --[[ Only windows with something in them. Seven lines of "nothing" is
-                 seven lines somebody has to read past to reach the one that
-                 matters. ]]--
-            if table.getn(channels) > 0 or table.getn(groups) > 0 then
-                OB.Raw("  [" .. i .. "] channels: "
-                        .. (table.concat(channels, ", ") ~= ""
-                                and table.concat(channels, ", ") or "none"))
-                OB.Raw("      groups: "
-                        .. (table.concat(groups, ", ") ~= ""
-                                and table.concat(groups, ", ") or "none"))
-            end
-        end
-    end
-
-    local remembered = 0
-    for _, list in pairs(OB.chatRemovals or {}) do
-        for _ in pairs(list) do remembered = remembered + 1 end
-    end
-
-    Say(remembered .. " remembered removal(s). "
-            .. "'/eq chat forget' clears them.")
-end
-
-
 --[[ **Leaving again, every time.**
 
      The client announces a join whether you asked for it or not, which makes it
@@ -3658,7 +3599,6 @@ function M:StorePopup()
 
     return true
 end
-
 
 
 --[[ Nothing to draw and nothing to hide: this module decorates frames the
