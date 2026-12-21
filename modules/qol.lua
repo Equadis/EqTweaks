@@ -269,6 +269,10 @@ local M = OB.RegisterModule({
              new information rather than a restatement. ]]--
         tipLevelColor = false,
         tipFlee = false,
+
+        --[[ **Weapons away whenever you are not fighting.** On, because it was
+             asked for. See `AutoSheathe`. ]]--
+        autoSheath = true,
     },
 
     options = {
@@ -450,6 +454,8 @@ local M = OB.RegisterModule({
 
         { "Keep Target Cleared After Esc", "keepTargetCleared", "boolean" },
 
+        { "Sheathe Weapons Out Of Combat", "autoSheath", "boolean" },
+
         { "Mounts", "__s_mount", "section", "mount" },
 
         { "Dismount To Cast", "dismount", "boolean" },
@@ -462,7 +468,8 @@ local M = OB.RegisterModule({
                "ACTIONBAR_SLOT_CHANGED", "UNIT_INVENTORY_CHANGED",
                "UI_ERROR_MESSAGE", "PLAYERBANKSLOTS_CHANGED",
                "QUEST_DETAIL", "QUEST_PROGRESS", "QUEST_COMPLETE",
-               "PLAYER_ENTER_COMBAT",
+               "PLAYER_ENTER_COMBAT", "PLAYER_LEAVE_COMBAT",
+               "START_AUTOREPEAT_SPELL", "STOP_AUTOREPEAT_SPELL",
                "GOSSIP_SHOW", "QUEST_GREETING" },
 })
 
@@ -3057,6 +3064,139 @@ end
      the second one works rather than repeating the same refusal. ]]--
 
 -- ---------------------------------------------------------------------------
+-- sheathing weapons out of combat
+-- ---------------------------------------------------------------------------
+
+--[==[ **1.12 has `ToggleSheath` and no way to ask which way it will go.**
+
+     `GetSheathState` comes from ClassicAPI: 1 away, 2 melee out, 3 ranged out.
+     Without it this does nothing at all -- a toggle pressed blind draws the
+     weapons about as often as it puts them away.
+
+     The toggle walks away -> melee -> ranged -> away, so somebody carrying a bow
+     needs two presses from melee. The client writes the state as it goes, so
+     both happen in one pass with a read between them.
+
+     The client itself refuses the toggle mid-cast, mid-channel and in a few
+     other states. A refusal changes nothing, and the next pass asks again.
+
+     **Drawing them yourself is respected.** The key binding and `/sheath` both
+     call the `ToggleSheath` global, so weapons drawn that way stay out until the
+     next fight ends. ]==]
+local SHEATHE_POLL = 0.25
+-- Quiet time wanted first, so a chain of pulls does not holster in between.
+local SHEATHE_DELAY = 1.5
+
+local function holdingFishingPole()
+    if type(GetInventoryItemLink) ~= "function" then return false end
+
+    local link = GetInventoryItemLink("player", 16)
+    if not link then return false end
+
+    local _, _, id = string.find(link, "item:(%d+)")
+    if not id then return false end
+    id = tonumber(id)
+
+    -- Weapon class 2, subclass 20: the same in every language.
+    if C_Item and type(C_Item.GetItemInfoInstant) == "function" then
+        local _, _, _, _, _, class, sub = C_Item.GetItemInfoInstant(id)
+        if class then return class == 2 and sub == 20 end
+    end
+
+    local _, _, _, _, _, subtype = GetItemInfo(id)
+    return subtype ~= nil
+            and string.find(string.lower(subtype), "fishing pole", 1, true) ~= nil
+end
+
+-- Anything that means the weapons should be left where they are for now.
+function M:SheatheBlocked()
+    if self.autoAttacking or self.autoShooting then return true end
+    if UnitAffectingCombat("player") then return true end
+    if UnitIsDeadOrGhost("player") then return true end
+    -- ClassicAPI keeps these under C_Spell and defines no globals.
+    local casts = C_Spell or {}
+    local casting = casts.UnitCastingInfo or UnitCastingInfo
+    local channelling = casts.UnitChannelInfo or UnitChannelInfo
+
+    if casting and casting("player") then return true end
+    if channelling and channelling("player") then return true end
+    if LootFrame and LootFrame:IsVisible() then return true end
+
+    return holdingFishingPole()
+end
+
+function M:AutoSheathe(now)
+    if not OB.ModuleEnabled("qol") or not self:Config().autoSheath then
+        self.sheatheAt = nil
+        return false
+    end
+
+    if type(GetSheathState) ~= "function" or not self.toggleSheath then
+        return false
+    end
+
+    -- A fight ends the player's own choice to have them out.
+    if UnitAffectingCombat("player") then self.drawnByHand = nil end
+
+    if GetSheathState() == 1 then
+        self.drawnByHand = nil
+        self.sheatheAt = nil
+        return false
+    end
+
+    if self.drawnByHand or self:SheatheBlocked() then
+        self.sheatheAt = nil
+        return false
+    end
+
+    if not self.sheatheAt then
+        self.sheatheAt = now + SHEATHE_DELAY
+        return false
+    end
+
+    if now < self.sheatheAt then return false end
+
+    self.sheatheAt = now + SHEATHE_DELAY
+
+    self.toggleSheath()
+    if GetSheathState() ~= 1 then self.toggleSheath() end
+
+    return true
+end
+
+function M:InstallAutoSheath()
+    if self.autoSheathInstalled then return end
+    if type(ToggleSheath) ~= "function" then return end
+    self.autoSheathInstalled = true
+
+    local original = ToggleSheath
+
+    -- Ours goes straight to the client, so only the player's presses are seen.
+    self.toggleSheath = original
+
+    ToggleSheath = function()
+        original()
+
+        if type(GetSheathState) == "function" then
+            OB.modules.qol.drawnByHand = GetSheathState() ~= 1
+        end
+    end
+
+    local frame = CreateFrame("Frame")
+    local nextAt = 0
+
+    frame:SetScript("OnUpdate", function()
+        local now = GetTime()
+        if now < nextAt then return end
+        nextAt = now + SHEATHE_POLL
+
+        OB.modules.qol:AutoSheathe(now)
+    end)
+
+    self.sheatheFrame = frame
+end
+
+-- ---------------------------------------------------------------------------
 -- turning the character model by dragging it
 -- ---------------------------------------------------------------------------
 
@@ -3762,8 +3902,19 @@ function M:OnEvent()
     --[[ The client announcing that a swing has begun, which is the only notice
          there is that something started attacking. ]]--
     if event == "PLAYER_ENTER_COMBAT" then
+        self.autoAttacking = true
         self:OnAttackStarted()
         self.attackWanted = nil
+        return
+    end
+
+    if event == "PLAYER_LEAVE_COMBAT" then
+        self.autoAttacking = nil
+        return
+    end
+
+    if event == "START_AUTOREPEAT_SPELL" or event == "STOP_AUTOREPEAT_SPELL" then
+        self.autoShooting = event == "START_AUTOREPEAT_SPELL" or nil
         return
     end
 
@@ -4554,6 +4705,7 @@ end
 function M:OnBind()
     self:InstallRetargetGuard()
     self:InstallDismount()
+    self:InstallAutoSheath()
     self:InstallModelRotation()
     self:InstallLazyModelRotation()
     self:InstallBagClicks()
